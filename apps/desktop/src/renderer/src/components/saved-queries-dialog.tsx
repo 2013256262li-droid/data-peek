@@ -10,7 +10,6 @@ import {
   FolderOpen,
   ChevronRight,
   ChevronDown,
-  Hash,
   Clock,
   BarChart3,
   SortAsc,
@@ -34,6 +33,46 @@ interface SavedQueriesDialogProps {
 interface TagFilter {
   tag: string
   mode: 'include' | 'exclude'
+}
+
+type SortOption = 'name' | 'created' | 'lastUsed' | 'usageCount'
+
+const STORAGE_KEY = 'data-peek:saved-queries-ui-state'
+
+interface UIState {
+  searchQuery: string
+  selectedFolder: string
+  selectedTags: TagFilter[]
+  sortBy: SortOption
+  expandedFolders: string[]
+}
+
+const DEFAULT_UI_STATE: UIState = {
+  searchQuery: '',
+  selectedFolder: 'all',
+  selectedTags: [],
+  sortBy: 'lastUsed',
+  expandedFolders: ['(ungrouped)']
+}
+
+function loadUIState(): UIState {
+  try {
+    const stored = localStorage.getItem(STORAGE_KEY)
+    if (stored) {
+      return { ...DEFAULT_UI_STATE, ...JSON.parse(stored) }
+    }
+  } catch {
+    // ignore parse errors
+  }
+  return { ...DEFAULT_UI_STATE }
+}
+
+function saveUIState(state: UIState) {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(state))
+  } catch {
+    // ignore storage errors
+  }
 }
 
 function formatRelativeTime(timestamp: number): string {
@@ -84,47 +123,6 @@ function getQueryTypeColor(type: string): string {
   }
 }
 
-type SortOption = 'name' | 'created' | 'lastUsed' | 'usageCount'
-
-const STORAGE_KEY = 'data-peek:saved-queries-ui-state'
-
-interface UIState {
-  searchQuery: string
-  selectedFolder: string
-  selectedTags: TagFilter[]
-  sortBy: SortOption
-  expandedFolders: string[]
-}
-
-const DEFAULT_UI_STATE: UIState = {
-  searchQuery: '',
-  selectedFolder: 'all',
-  selectedTags: [],
-  sortBy: 'lastUsed',
-  expandedFolders: ['(ungrouped)']
-}
-
-function loadUIState(): UIState {
-  try {
-    const stored = localStorage.getItem(STORAGE_KEY)
-    if (stored) {
-      return { ...DEFAULT_UI_STATE, ...JSON.parse(stored) }
-    }
-  } catch {
-    // ignore parse errors
-  }
-  return DEFAULT_UI_STATE
-}
-
-function saveUIState(state: Partial<UIState>) {
-  try {
-    const current = loadUIState()
-    localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...current, ...state }))
-  } catch {
-    // ignore storage errors
-  }
-}
-
 export function SavedQueriesDialog({ open, onOpenChange, onEditQuery }: SavedQueriesDialogProps) {
   const savedQueries = useSavedQueryStore((s) => s.savedQueries)
   const isInitialized = useSavedQueryStore((s) => s.isInitialized)
@@ -142,13 +140,10 @@ export function SavedQueriesDialog({ open, onOpenChange, onEditQuery }: SavedQue
   const updateTabQuery = useTabStore((s) => s.updateTabQuery)
 
   const [uiState, setUIState] = useState<UIState>(() => loadUIState())
-  const [showFilterBar, setShowFilterBar] = useState(false)
   const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null)
   const [isDeleting, setIsDeleting] = useState(false)
-  const [searchFocused, setSearchFocused] = useState(false)
   const searchInputRef = useRef<HTMLInputElement>(null)
-
-  const { searchQuery, selectedFolder, selectedTags, sortBy, expandedFolders } = uiState
+  const hasOpenedRef = useRef(false)
 
   const updateUIState = useCallback((updates: Partial<UIState>) => {
     setUIState((prev) => {
@@ -158,41 +153,45 @@ export function SavedQueriesDialog({ open, onOpenChange, onEditQuery }: SavedQue
     })
   }, [])
 
-  const toggleFolderExpanded = useCallback((folder: string) => {
-    updateUIState({
-      expandedFolders: expandedFolders.includes(folder)
-        ? expandedFolders.filter((f) => f !== folder)
-        : [...expandedFolders, folder]
-    })
-  }, [expandedFolders, updateUIState])
-
-  // Initialize on open
+  // Initialize on first open
   useEffect(() => {
-    if (open && !isInitialized) {
-      initializeSavedQueries()
-    }
     if (open) {
-      setUIState(loadUIState())
+      if (!isInitialized) {
+        initializeSavedQueries()
+      }
+      if (!hasOpenedRef.current) {
+        hasOpenedRef.current = true
+        const saved = loadUIState()
+        setUIState(saved)
+      }
       setTimeout(() => {
         searchInputRef.current?.focus()
       }, 100)
+    } else {
+      setDeleteConfirmId(null)
+      setIsDeleting(false)
     }
   }, [open, isInitialized, initializeSavedQueries])
 
-  // Get available folders and tags
+  // Reset open ref when component unmounts
+  useEffect(() => {
+    return () => {
+      hasOpenedRef.current = false
+    }
+  }, [])
+
   const folders = useMemo(() => getFolders(), [getFolders])
   const tags = useMemo(() => getTags(), [getTags])
 
-  // Calculate tag counts based on current filters (excluding tag filter itself)
+  const { searchQuery, selectedFolder, selectedTags, sortBy, expandedFolders } = uiState
+
   const tagCounts = useMemo(() => {
     const counts: Record<string, number> = {}
+    let base = savedQueries
 
-    let baseResult = savedQueries
-
-    // Apply search filter
     if (searchQuery) {
       const lowerSearch = searchQuery.toLowerCase()
-      baseResult = baseResult.filter(
+      base = base.filter(
         (q) =>
           q.name.toLowerCase().includes(lowerSearch) ||
           q.query.toLowerCase().includes(lowerSearch) ||
@@ -200,16 +199,15 @@ export function SavedQueriesDialog({ open, onOpenChange, onEditQuery }: SavedQue
       )
     }
 
-    // Apply folder filter
     if (selectedFolder !== 'all') {
       if (selectedFolder === '(ungrouped)') {
-        baseResult = baseResult.filter((q) => !q.folder)
+        base = base.filter((q) => !q.folder)
       } else {
-        baseResult = baseResult.filter((q) => q.folder === selectedFolder)
+        base = base.filter((q) => q.folder === selectedFolder)
       }
     }
 
-    baseResult.forEach((q) => {
+    base.forEach((q) => {
       q.tags.forEach((tag) => {
         counts[tag] = (counts[tag] || 0) + 1
       })
@@ -218,11 +216,9 @@ export function SavedQueriesDialog({ open, onOpenChange, onEditQuery }: SavedQue
     return counts
   }, [savedQueries, searchQuery, selectedFolder])
 
-  // Filter and sort queries
   const filteredQueries = useMemo(() => {
     let result = savedQueries
 
-    // Search filter
     if (searchQuery) {
       const lowerSearch = searchQuery.toLowerCase()
       result = result.filter(
@@ -233,7 +229,6 @@ export function SavedQueriesDialog({ open, onOpenChange, onEditQuery }: SavedQue
       )
     }
 
-    // Folder filter
     if (selectedFolder !== 'all') {
       if (selectedFolder === '(ungrouped)') {
         result = result.filter((q) => !q.folder)
@@ -242,27 +237,21 @@ export function SavedQueriesDialog({ open, onOpenChange, onEditQuery }: SavedQue
       }
     }
 
-    // Tag filter - support multi-tag filtering
     if (selectedTags.length > 0) {
-      result = result.filter((q) => {
-        const includeTags = selectedTags.filter((t) => t.mode === 'include').map((t) => t.tag)
-        const excludeTags = selectedTags.filter((t) => t.mode === 'exclude').map((t) => t.tag)
+      const includeTags = selectedTags.filter((t) => t.mode === 'include').map((t) => t.tag)
+      const excludeTags = selectedTags.filter((t) => t.mode === 'exclude').map((t) => t.tag)
 
-        // Exclude tags first
+      result = result.filter((q) => {
         if (excludeTags.some((tag) => q.tags.includes(tag))) {
           return false
         }
-
-        // Include tags: must include ALL include tags
         if (includeTags.length > 0) {
           return includeTags.every((tag) => q.tags.includes(tag))
         }
-
         return true
       })
     }
 
-    // Sort
     result = [...result].sort((a, b) => {
       switch (sortBy) {
         case 'name':
@@ -281,7 +270,6 @@ export function SavedQueriesDialog({ open, onOpenChange, onEditQuery }: SavedQue
     return result
   }, [savedQueries, searchQuery, selectedFolder, selectedTags, sortBy])
 
-  // Group by folder
   const groupedQueries = useMemo(() => {
     const groups: { folder: string; queries: SavedQuery[] }[] = []
     const folderMap = new Map<string, SavedQuery[]>()
@@ -294,7 +282,6 @@ export function SavedQueriesDialog({ open, onOpenChange, onEditQuery }: SavedQue
       folderMap.get(folder)!.push(q)
     })
 
-    // Sort folders: named folders first, then ungrouped
     const sortedFolders = Array.from(folderMap.keys()).sort((a, b) => {
       if (a === '(ungrouped)') return 1
       if (b === '(ungrouped)') return -1
@@ -308,79 +295,124 @@ export function SavedQueriesDialog({ open, onOpenChange, onEditQuery }: SavedQue
     return groups
   }, [filteredQueries])
 
-  // Tag management
+  const toggleFolderExpanded = useCallback(
+    (folder: string) => {
+      setUIState((prev) => {
+        const isExpanded = prev.expandedFolders.includes(folder)
+        const nextExpanded = isExpanded
+          ? prev.expandedFolders.filter((f) => f !== folder)
+          : [...prev.expandedFolders, folder]
+        const next = { ...prev, expandedFolders: nextExpanded }
+        saveUIState(next)
+        return next
+      })
+    },
+    []
+  )
+
   const toggleTagInclude = useCallback(
     (tag: string) => {
-      const existingTag = selectedTags.find((t) => t.tag === tag)
-      if (existingTag) {
-        if (existingTag.mode === 'include') {
-          // Remove tag filter entirely
-          updateUIState({
-            selectedTags: selectedTags.filter((t) => t.tag !== tag)
-          })
-        } else {
-          // Switch from exclude to include
-          updateUIState({
-            selectedTags: selectedTags.map((t) =>
+      setUIState((prev) => {
+        const existing = prev.selectedTags.find((t) => t.tag === tag)
+        let nextTags: TagFilter[]
+
+        if (existing) {
+          if (existing.mode === 'include') {
+            nextTags = prev.selectedTags.filter((t) => t.tag !== tag)
+          } else {
+            nextTags = prev.selectedTags.map((t) =>
               t.tag === tag ? { tag, mode: 'include' as const } : t
             )
-          })
+          }
+        } else {
+          nextTags = [...prev.selectedTags, { tag, mode: 'include' }]
         }
-      } else {
-        // Add new include tag
-        updateUIState({
-          selectedTags: [...selectedTags, { tag, mode: 'include' }]
-        })
-      }
+
+        const next = { ...prev, selectedTags: nextTags }
+        saveUIState(next)
+        return next
+      })
     },
-    [selectedTags, updateUIState]
+    []
   )
 
   const toggleTagExclude = useCallback(
     (e: React.MouseEvent, tag: string) => {
       e.preventDefault()
       e.stopPropagation()
-      const existingTag = selectedTags.find((t) => t.tag === tag)
-      if (existingTag) {
-        if (existingTag.mode === 'exclude') {
-          // Remove tag filter entirely
-          updateUIState({
-            selectedTags: selectedTags.filter((t) => t.tag !== tag)
-          })
-        } else {
-          // Switch from include to exclude
-          updateUIState({
-            selectedTags: selectedTags.map((t) =>
+
+      setUIState((prev) => {
+        const existing = prev.selectedTags.find((t) => t.tag === tag)
+        let nextTags: TagFilter[]
+
+        if (existing) {
+          if (existing.mode === 'exclude') {
+            nextTags = prev.selectedTags.filter((t) => t.tag !== tag)
+          } else {
+            nextTags = prev.selectedTags.map((t) =>
               t.tag === tag ? { tag, mode: 'exclude' as const } : t
             )
-          })
+          }
+        } else {
+          nextTags = [...prev.selectedTags, { tag, mode: 'exclude' }]
         }
-      } else {
-        // Add new exclude tag
-        updateUIState({
-          selectedTags: [...selectedTags, { tag, mode: 'exclude' }]
-        })
-      }
+
+        const next = { ...prev, selectedTags: nextTags }
+        saveUIState(next)
+        return next
+      })
     },
-    [selectedTags, updateUIState]
+    []
   )
 
   const clearTagFilter = useCallback(
     (tag: string) => {
-      updateUIState({
-        selectedTags: selectedTags.filter((t) => t.tag !== tag)
+      setUIState((prev) => {
+        const nextTags = prev.selectedTags.filter((t) => t.tag !== tag)
+        const next = { ...prev, selectedTags: nextTags }
+        saveUIState(next)
+        return next
       })
     },
-    [selectedTags, updateUIState]
+    []
   )
 
   const clearAllFilters = useCallback(() => {
-    updateUIState({
-      searchQuery: '',
-      selectedFolder: 'all',
-      selectedTags: []
+    setUIState((prev) => {
+      const next = {
+        ...prev,
+        searchQuery: '',
+        selectedFolder: 'all',
+        selectedTags: []
+      }
+      saveUIState(next)
+      return next
     })
-  }, [updateUIState])
+    setDeleteConfirmId(null)
+  }, [])
+
+  const handleSearchChange = useCallback(
+    (e: React.ChangeEvent<HTMLInputElement>) => {
+      updateUIState({ searchQuery: e.target.value })
+      setDeleteConfirmId(null)
+    },
+    [updateUIState]
+  )
+
+  const handleFolderChange = useCallback(
+    (value: string) => {
+      updateUIState({ selectedFolder: value })
+      setDeleteConfirmId(null)
+    },
+    [updateUIState]
+  )
+
+  const handleSortChange = useCallback(
+    (value: string) => {
+      updateUIState({ sortBy: value as SortOption })
+    },
+    [updateUIState]
+  )
 
   const handleLoadQuery = useCallback(
     (query: SavedQuery) => {
@@ -421,12 +453,18 @@ export function SavedQueriesDialog({ open, onOpenChange, onEditQuery }: SavedQue
     [connections]
   )
 
-  const getTagFilterMode = (tag: string): TagFilter['mode'] | null => {
-    const filter = selectedTags.find((t) => t.tag === tag)
-    return filter?.mode || null
-  }
+  const getTagFilterMode = useCallback(
+    (tag: string): TagFilter['mode'] | null => {
+      const filter = selectedTags.find((t) => t.tag === tag)
+      return filter?.mode || null
+    },
+    [selectedTags]
+  )
 
-  const hasActiveFilters = searchQuery || selectedFolder !== 'all' || selectedTags.length > 0
+  const hasActiveFilters = useMemo(
+    () => searchQuery || selectedFolder !== 'all' || selectedTags.length > 0,
+    [searchQuery, selectedFolder, selectedTags]
+  )
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -442,7 +480,6 @@ export function SavedQueriesDialog({ open, onOpenChange, onEditQuery }: SavedQue
           </DialogTitle>
         </DialogHeader>
 
-        {/* Error State */}
         {error && (
           <Alert variant="destructive" className="mx-4 mt-3 mb-0">
             <AlertCircle className="size-4" />
@@ -465,7 +502,6 @@ export function SavedQueriesDialog({ open, onOpenChange, onEditQuery }: SavedQue
           </Alert>
         )}
 
-        {/* Search and Filters */}
         <div className="px-4 py-3 border-b space-y-3 shrink-0">
           <div className="relative">
             <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 size-4 text-muted-foreground" />
@@ -474,13 +510,8 @@ export function SavedQueriesDialog({ open, onOpenChange, onEditQuery }: SavedQue
               type="text"
               placeholder="Search saved queries by name, SQL, or description..."
               value={searchQuery}
-              onChange={(e) => updateUIState({ searchQuery: e.target.value })}
-              onFocus={() => setSearchFocused(true)}
-              onBlur={() => setSearchFocused(false)}
-              className={cn(
-                'pl-9 pr-9',
-                searchFocused && 'ring-2 ring-offset-0'
-              )}
+              onChange={handleSearchChange}
+              className="pl-9 pr-9"
             />
             {searchQuery && (
               <Button
@@ -494,9 +525,8 @@ export function SavedQueriesDialog({ open, onOpenChange, onEditQuery }: SavedQue
             )}
           </div>
 
-          {/* Main filter controls */}
           <div className="flex items-center gap-2 flex-wrap">
-            <Select value={selectedFolder} onValueChange={(v) => updateUIState({ selectedFolder: v })}>
+            <Select value={selectedFolder} onValueChange={handleFolderChange}>
               <SelectTrigger className="w-[160px] h-8 text-xs">
                 <FolderOpen className="size-3 mr-1.5" />
                 <SelectValue placeholder="All folders" />
@@ -512,10 +542,7 @@ export function SavedQueriesDialog({ open, onOpenChange, onEditQuery }: SavedQue
               </SelectContent>
             </Select>
 
-            <Select
-              value={sortBy}
-              onValueChange={(v) => updateUIState({ sortBy: v as SortOption })}
-            >
+            <Select value={sortBy} onValueChange={handleSortChange}>
               <SelectTrigger className="w-[130px] h-8 text-xs">
                 <SortAsc className="size-3 mr-1.5" />
                 <SelectValue />
@@ -536,7 +563,6 @@ export function SavedQueriesDialog({ open, onOpenChange, onEditQuery }: SavedQue
             )}
           </div>
 
-          {/* Tag filter bar */}
           {tags.length > 0 && (
             <div className="space-y-2">
               <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
@@ -544,6 +570,7 @@ export function SavedQueriesDialog({ open, onOpenChange, onEditQuery }: SavedQue
                 {tags.map((tag) => {
                   const mode = getTagFilterMode(tag)
                   const count = tagCounts[tag] || 0
+
                   return (
                     <TooltipProvider key={tag}>
                       <Tooltip>
@@ -581,7 +608,6 @@ export function SavedQueriesDialog({ open, onOpenChange, onEditQuery }: SavedQue
                 })}
               </div>
 
-              {/* Active tag filter chips */}
               {selectedTags.length > 0 && (
                 <div className="flex items-center gap-1.5 pt-1 border-t border-border/50">
                   <Filter className="size-3 text-muted-foreground shrink-0" />
@@ -614,7 +640,6 @@ export function SavedQueriesDialog({ open, onOpenChange, onEditQuery }: SavedQue
           )}
         </div>
 
-        {/* Query List */}
         <ScrollArea className="flex-1">
           <div className="p-4 space-y-4">
             {groupedQueries.length === 0 ? (
@@ -626,9 +651,7 @@ export function SavedQueriesDialog({ open, onOpenChange, onEditQuery }: SavedQue
                     </div>
                     <div>
                       <h3 className="font-medium text-foreground">No saved queries yet</h3>
-                      <p className="text-sm mt-1">
-                        Save a query from the editor to see it here
-                      </p>
+                      <p className="text-sm mt-1">Save a query from the editor to see it here</p>
                     </div>
                     <div className="text-xs text-muted-foreground/70">
                       <p>Tip: Use tags and folders to organize your queries</p>
@@ -641,9 +664,7 @@ export function SavedQueriesDialog({ open, onOpenChange, onEditQuery }: SavedQue
                     </div>
                     <div>
                       <h3 className="font-medium text-foreground">No queries match your filters</h3>
-                      <p className="text-sm mt-1">
-                        Try adjusting your search or filter criteria
-                      </p>
+                      <p className="text-sm mt-1">Try adjusting your search or filter criteria</p>
                     </div>
                     <Button variant="secondary" size="sm" onClick={clearAllFilters}>
                       Clear all filters
@@ -664,7 +685,7 @@ export function SavedQueriesDialog({ open, onOpenChange, onEditQuery }: SavedQue
                   onOpenChange={() => toggleFolderExpanded(group.folder)}
                 >
                   <CollapsibleTrigger className="flex items-center gap-2 w-full text-left hover:bg-muted/50 rounded-md px-2 py-1.5 transition-colors">
-                    {expandedFolders.has(group.folder) ? (
+                    {expandedFolders.includes(group.folder) ? (
                       <ChevronDown className="size-4 text-muted-foreground" />
                     ) : (
                       <ChevronRight className="size-4 text-muted-foreground" />
@@ -867,7 +888,6 @@ export function SavedQueriesDialog({ open, onOpenChange, onEditQuery }: SavedQue
           </div>
         </ScrollArea>
 
-        {/* Footer - quick stats */}
         <div className="px-4 py-2 border-t bg-muted/30 text-xs text-muted-foreground flex items-center justify-between shrink-0">
           <div className="flex items-center gap-4">
             <span>
